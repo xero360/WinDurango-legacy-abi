@@ -1,63 +1,139 @@
-name: Build WD
-
+name: Build WinDurango legacy ABI experiment
 on:
-  push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
-
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   build:
-
     runs-on: windows-2025-vs2026
-
+    timeout-minutes: 90
     steps:
-    - uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          ref: 54bfbe6f108c61bab7a48fea394d254369e635ab
+          persist-credentials: false
+      - name: Apply explicit legacy ABI compatibility patch
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import re
 
-    - uses: chetan/git-restore-mtime-action@v2
+          def change(path, signature, replacement):
+              p = Path(path)
+              old = p.read_text(encoding='utf-8-sig')
+              pattern = re.escape(signature) + r'\s*\{.*?\n\}'
+              new, count = re.subn(pattern, lambda _: replacement, old, flags=re.S)
+              if count != 1:
+                  raise RuntimeError(f'{path}: expected one function, got {count}')
+              p.write_text(new, encoding='utf-8')
 
-    - name: Cache Windows SDK
-      id: cache-winsdk
-      uses: actions/cache@v5
-      with:
-        path: C:\Program Files (x86)\Windows Kits\10
-        key: windows-sdk-28000
-    
-    - uses: ChristopheLav/windows-sdk-install@v1
-      if: steps.cache-winsdk.outputs.cache-hit != 'true'
-      with:
-        version-sdk: 28000
-        features: 'OptionId.UWPCPP,OptionId.DesktopCPParm64'
-
-    - uses: ilammy/msvc-dev-cmd@v1
-      with: 
-        sdk: 10.0.28000.0
-
-    - name: Install VCPkg Packages
-      uses: lukka/run-vcpkg@v11
-
-    - name: Cache Cmake
-      uses: actions/cache@v5
-      with: 
-        path: build
-        key: cmake-${{ hashFiles('**/CMakeLists.txt') }}-${{ github.sha }}
-        restore-keys: cmake-${{ hashFiles('**/CMakeLists.txt') }}-
-    
-    - name: Configure CMake
-      run: |
-          New-Item -ItemType Directory -Force -Path build
-          cd build
-          cmake .. -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
-          cd ../
-
-    - name: Build WinDurango
-      run: cmake --build build --config Release
-
-    - name: Upload Artifact
-      uses: actions/upload-artifact@v7
-      with:
-        name: WinDurango-Release
-        path: build/bin/Release/
-        archive: true
+          helper = r'''static inline bool ReadLegacyCompatibleVersion(DWORD& major, DWORD& minor, DWORD& build, DWORD& revision)
+          {
+              const wchar_t* file = L".\\EmbeddedXvd\\Windows\\System32\\combase.dll";
+              DWORD ignored = 0;
+              DWORD size = GetFileVersionInfoSizeW(file, &ignored);
+              if (size) {
+                  BYTE* data = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(), 0, size));
+                  if (!data) return false;
+                  VS_FIXEDFILEINFO* info = nullptr;
+                  UINT length = 0;
+                  bool valid = GetFileVersionInfoW(file, 0, size, data) &&
+                      VerQueryValueW(data, L"\\", reinterpret_cast<LPVOID*>(&info), &length) &&
+                      info && length >= sizeof(VS_FIXEDFILEINFO) && info->dwSignature == VS_FFI_SIGNATURE;
+                  if (valid) {
+                      major = HIWORD(info->dwProductVersionMS);
+                      minor = LOWORD(info->dwProductVersionMS);
+                      build = HIWORD(info->dwProductVersionLS);
+                      revision = LOWORD(info->dwProductVersionLS);
+                  }
+                  HeapFree(GetProcessHeap(), 0, data);
+                  return valid;
+              }
+              // Explicit opt-in only: the title's build SDK is not a verified GameOS version.
+              // This is an experimental emulated compatibility target, not a real GameOS image.
+              wchar_t requested[32]{};
+              DWORD n = GetEnvironmentVariableW(L"WINDURANGO_LEGACY_XDK", requested, 32);
+              if (n && n < 32 && lstrcmpW(requested, L"6.2.13326.0") == 0) {
+                  major = 6; minor = 2; build = 13326; revision = 0;
+                  OutputDebugStringW(L"WinDurango: experimental legacy ABI target 6.2.13326.0; GameOS version unverified.\n");
+                  return true;
+              }
+              OutputDebugStringW(L"WinDurango: GameOS version unavailable; legacy ABI mode not selected.\n");
+              return false;
+          }
+          '''
+          change('projects/WinDurango.D3D11X/include/WinDurango.D3D11X/d3d11.x.h', 'void GetCombaseVersion()', helper + r'''
+          bool GetCombaseVersion()
+          {
+              DWORD major=0, minor=0, build=0, revision=0;
+              if (!ReadLegacyCompatibleVersion(major, minor, build, revision)) {
+                  MessageBoxW(nullptr, L"GameOS version unavailable. Provide EmbeddedXvd, or explicitly select the experimental legacy ABI target.", L"D3D11.X Error", MB_ICONERROR);
+                  return false;
+              }
+              g_ABI.Major = major; g_ABI.Minor = minor;
+              g_ABI.Build = build; g_ABI.Revision = revision;
+              return true;
+          }''')
+          change('projects/WinDurango.KernelX/src/kernelx.cpp', 'EXTERN_C VOID __stdcall GetSystemOSVersion(LPSYSTEMOSVERSIONINFO lpVersionInformation)', helper + r'''
+          EXTERN_C VOID __stdcall GetSystemOSVersion(LPSYSTEMOSVERSIONINFO lpVersionInformation)
+          {
+              if (!lpVersionInformation) { SetLastError(ERROR_INVALID_PARAMETER); return; }
+              DWORD major=0, minor=0, build=0, revision=0;
+              bool available = ReadLegacyCompatibleVersion(major, minor, build, revision);
+              lpVersionInformation->MajorVersion = (BYTE)major;
+              lpVersionInformation->MinorVersion = (BYTE)minor;
+              lpVersionInformation->BuildNumber = (WORD)build;
+              lpVersionInformation->Revision = (WORD)revision;
+              SetLastError(available ? ERROR_SUCCESS : ERROR_NOT_READY);
+          }''')
+          p = Path('projects/WinDurango.D3D11X/src/dllmain.cpp')
+          s = p.read_text(encoding='utf-8-sig')
+          if s.count('GetCombaseVersion();') != 1:
+              raise RuntimeError('Unexpected graphics initialization source')
+          p.write_text(s.replace('GetCombaseVersion();', 'if (!GetCombaseVersion()) return FALSE;'), encoding='utf-8')
+          print('Patched version detection in graphics and kernel; original source revision pinned.')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --stat
+          git diff --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Cache Windows SDK
+        id: cache-winsdk
+        uses: actions/cache@v5
+        with:
+          path: C:\Program Files (x86)\Windows Kits\10
+          key: windows-sdk-28000
+      - uses: ChristopheLav/windows-sdk-install@v1
+        if: steps.cache-winsdk.outputs.cache-hit != 'true'
+        with:
+          version-sdk: 28000
+          features: 'OptionId.UWPCPP,OptionId.DesktopCPParm64'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          sdk: 10.0.28000.0
+      - name: Install VCPkg Packages
+        uses: lukka/run-vcpkg@v11
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build "-DCMAKE_TOOLCHAIN_FILE=$env:GITHUB_WORKSPACE/vcpkg/scripts/buildsystems/vcpkg.cmake"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build modified graphics and kernel DLLs
+        run: |
+          cmake --build build --config Release --target WinDurango.D3D11X
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($name in @('d3d11_x.dll','kernelx.dll')) {
+            $file = Join-Path 'build/bin/Release' $name
+            if (!(Test-Path -LiteralPath $file)) { throw "Missing DLL: $file" }
+            Get-FileHash -LiteralPath $file -Algorithm SHA256
+          }
+      - name: Upload modified DLLs only
+        uses: actions/upload-artifact@v7
+        with:
+          name: WinDurango-Legacy-ABI-DLLs
+          path: |
+            build/bin/Release/d3d11_x.dll
+            build/bin/Release/kernelx.dll
+          if-no-files-found: error
+          archive: true
+          retention-days: 7
