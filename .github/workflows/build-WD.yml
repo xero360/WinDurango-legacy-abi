@@ -8,10 +8,17 @@ jobs:
     runs-on: windows-2025-vs2026
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 54bfbe6f108c61bab7a48fea394d254369e635ab
-          persist-credentials: false
+      - name: Fetch pinned public source without submodules
+        shell: pwsh
+        run: |
+          git init
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git remote add origin https://github.com/WinDurango/WinDurango.git
+          git fetch --depth=1 origin 54bfbe6f108c61bab7a48fea394d254369e635ab
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git log -1 --format=%H
       - name: Apply explicit legacy ABI compatibility patch
         shell: pwsh
         run: |
